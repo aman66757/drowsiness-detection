@@ -1,4 +1,5 @@
-import math, struct, time, wave
+import csv, math, struct, time, wave
+from datetime import datetime
 from pathlib import Path
 import cv2
 import numpy as np
@@ -8,13 +9,25 @@ import tensorflow as tf
 # ---------------- settings ----------------
 MODEL_OWN = "models/drowsiness_model_own.keras"          # fine-tuned on your webcam (optional)
 MODEL_MRL = "models/drowsiness_model_subject.keras"      # fallback
-USE_FIXED_BOXES = True      # front face: classify fixed eye regions (same as capture_own.py)
-CLOSED_THRESHOLD = 0.5      # raise (0.6-0.7) if open eyes trigger; lower (0.3-0.4) if closed eyes are missed
+USE_FIXED_BOXES = True      # front face: classify fixed eye regions
+CLOSED_THRESHOLD = 0.5      # change live with the - and = keys
 DROWSY_SECONDS = 2.0        # closed-eye time needed for the alarm
 HIDDEN_SECONDS = 2.0        # no face / no eye visible -> warning beeps
 ESCALATE_SECONDS = 5.0      # hidden this long -> full alarm
 SMOOTHING = 0.5             # 0-1, higher = reacts faster, lower = steadier
 # ------------------------------------------
+
+Path("assets").mkdir(exist_ok=True)
+Path("logs").mkdir(exist_ok=True)
+Path("screenshots").mkdir(exist_ok=True)
+LOG = Path("logs/events.csv")
+if not LOG.exists():
+    LOG.write_text("timestamp,event,detail\n")
+
+
+def log_event(event, detail=""):
+    with LOG.open("a", newline="") as f:
+        csv.writer(f).writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S"), event, detail])
 
 
 def make_wav(path, freq, on_secs, total_secs):
@@ -26,7 +39,6 @@ def make_wav(path, freq, on_secs, total_secs):
             f.writeframes(struct.pack("<h", v))
 
 
-Path("assets").mkdir(exist_ok=True)
 if not Path("assets/alarm.wav").exists():
     make_wav("assets/alarm.wav", 880, 1.0, 1.0)          # continuous alarm
 if not Path("assets/warning.wav").exists():
@@ -102,22 +114,37 @@ def p_closed(roi, box, size):
     if crop.size == 0:
         return None
     crop = cv2.resize(crop, size).astype("float32")                      # raw 0-255 pixels
-    x = crop.reshape(1, size[1], size[0], 1)
-    return float(model(x, training=False).numpy()[0][0])                 # index 0 = Closed
+    return float(model(crop.reshape(1, size[1], size[0], 1), training=False).numpy()[0][0])   # index 0 = Closed
 
 
-in_h, in_w = model.input_shape[1], model.input_shape[2]
-SIZE = (in_w, in_h)
-
+SIZE = (model.input_shape[2], model.input_shape[1])
 cap = cv2.VideoCapture(0)
 closed_timer = Timer(cap=DROWSY_SECONDS + 0.5, drain=2.0)
 hidden_timer = Timer(cap=ESCALATE_SECONDS + 0.5, drain=4.0)
-drowsy, smooth_p, last = False, None, time.time()
+drowsy = drowsy_prev = warn_prev = paused = False
+smooth_p, closed_began = None, None
+alarms = warnings = frames = 0
+started = last = time.time()
+log_event("SESSION_START", f"model={model_path}")
 
 while True:
     ok, frame = cap.read()
     if not ok:
         break
+
+    if paused:
+        set_sound(None)
+        cv2.putText(frame, "PAUSED - press SPACE to resume", (10, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        last = time.time()
+        cv2.imshow("Driver Drowsiness Detection", frame)
+        k = cv2.waitKey(30) & 0xFF
+        if k == ord(" "):
+            paused = False
+        elif k == ord("q"):
+            break
+        continue
+
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     face, kind = find_face(gray)
     probs, source = [], ""
@@ -146,6 +173,7 @@ while True:
     now = time.time()
     dt = now - last
     last = now
+    frames += 1
 
     eyes_seen = len(probs) > 0
     if eyes_seen:
@@ -156,6 +184,10 @@ while True:
 
     closed_t = closed_timer.update(closed_now, dt)
     hidden_t = hidden_timer.update(hidden_now, dt)
+    if closed_now and closed_began is None:
+        closed_began = now
+    elif not closed_now and closed_t <= 0.0:
+        closed_began = None
 
     if closed_t >= DROWSY_SECONDS or hidden_t >= ESCALATE_SECONDS:
         drowsy = True
@@ -163,6 +195,18 @@ while True:
         drowsy = False
     warn_on = hidden_t >= HIDDEN_SECONDS and not drowsy
     set_sound("alarm" if drowsy else "warn" if warn_on else None)
+
+    if drowsy and not drowsy_prev:
+        alarms += 1
+        if hidden_t >= ESCALATE_SECONDS:
+            log_event("DROWSY_ALARM", "reason=eyes_not_visible")
+        else:
+            delay = now - closed_began if closed_began else 0.0
+            log_event("DROWSY_ALARM", f"delay_after_eyes_closed={delay:.2f}s")
+    if warn_on and not warn_prev:
+        warnings += 1
+        log_event("EYES_NOT_VISIBLE_WARNING")
+    drowsy_prev, warn_prev = drowsy, warn_on
 
     if drowsy:
         status = "DROWSY! WAKE UP"
@@ -177,17 +221,37 @@ while True:
     else:
         status = "Searching for eyes..." if face is not None else "Face not detected"
 
-    cv2.putText(frame, status, (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    fh, fw = frame.shape[:2]
     pc = f"{smooth_p:.2f}" if (eyes_seen and smooth_p is not None) else "--"
-    cv2.putText(frame, f"P(closed)={pc} [{source}]  closed={closed_t:.1f}s  hidden={hidden_t:.1f}s",
-                (10, frame.shape[0] - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-    cv2.putText(frame, f"FPS {1 / (dt + 1e-6):.0f}", (10, frame.shape[0] - 15),
+    cv2.putText(frame, status, (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    cv2.putText(frame, "SPACE pause | S screenshot | -/= sensitivity | Q quit",
+                (10, fh - 65), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+    cv2.putText(frame, f"P(closed)={pc} [{source}] thr={CLOSED_THRESHOLD:.2f}  "
+                       f"closed={closed_t:.1f}s  hidden={hidden_t:.1f}s",
+                (10, fh - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    cv2.putText(frame, f"FPS {1 / (dt + 1e-6):.0f}", (10, fh - 15),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    cv2.putText(frame, f"Alarms {alarms}  Warnings {warnings}", (fw - 250, fh - 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
 
-    cv2.imshow("Driver Drowsiness Detection (q to quit)", frame)
-    if cv2.waitKey(1) & 0xFF == ord("q"):
+    cv2.imshow("Driver Drowsiness Detection", frame)
+    k = cv2.waitKey(1) & 0xFF
+    if k == ord("q"):
         break
+    elif k == ord(" "):
+        paused = True
+    elif k == ord("s"):
+        name = f"screenshots/{datetime.now():%Y%m%d_%H%M%S}.png"
+        cv2.imwrite(name, frame)
+        print("Saved", name)
+    elif k == ord("-"):
+        CLOSED_THRESHOLD = max(0.1, CLOSED_THRESHOLD - 0.05)
+    elif k == ord("="):
+        CLOSED_THRESHOLD = min(0.9, CLOSED_THRESHOLD + 0.05)
 
 set_sound(None)
 cap.release()
 cv2.destroyAllWindows()
+secs = time.time() - started
+log_event("SESSION_END", f"alarms={alarms} warnings={warnings} avg_fps={frames / max(secs, 1):.1f}")
+print(f"Session {secs:.0f}s | alarms {alarms} | warnings {warnings} | average FPS {frames / max(secs, 1):.1f}")
